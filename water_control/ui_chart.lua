@@ -280,16 +280,16 @@ function ui_chart.drawReportPanel()
     local btnW = 10
     UI.reportPanel.tabButtons = {}
 
-    -- 小时/天按钮
+    -- 近24小时/近7天按钮
     UI.reportPanel.tabButtons.timeHour = { x = area.x + 3, y = toolY, w = btnW, h = 1, action = "time_hour" }
     local hourBg = UI.reportPanel.timeDimension == "hour" and UI.COLORS.BTN_BG_HOVER or UI.COLORS.BTN_BG
     local hourColor = UI.reportPanel.timeDimension == "hour" and UI.COLORS.TEXT_CYAN or UI.COLORS.TEXT
-    ui_draw.drawButton(area.x + 3, toolY, btnW, "小时维度", hourColor, hourBg)
+    ui_draw.drawButton(area.x + 3, toolY, btnW, "近24小时", hourColor, hourBg)
 
     UI.reportPanel.tabButtons.timeDay = { x = area.x + 3 + btnW + 1, y = toolY, w = btnW, h = 1, action = "time_day" }
     local dayBg = UI.reportPanel.timeDimension == "day" and UI.COLORS.BTN_BG_HOVER or UI.COLORS.BTN_BG
     local dayColor = UI.reportPanel.timeDimension == "day" and UI.COLORS.TEXT_CYAN or UI.COLORS.TEXT
-    ui_draw.drawButton(area.x + 3 + btnW + 1, toolY, btnW, "天维度", dayColor, dayBg)
+    ui_draw.drawButton(area.x + 3 + btnW + 1, toolY, btnW, "近7天", dayColor, dayBg)
 
     -- 等级按钮
     local levelBtnStartX = area.x + 3 + btnW * 2 + 3
@@ -319,8 +319,8 @@ function ui_chart.drawReportPanel()
 
     if #data < 2 then
         local tip = UI.reportPanel.timeDimension == "hour"
-            and "小时数据采集中，请运行满1小时后查看"
-            or "天数据采集中，请运行满1天后查看"
+            and "近24小时数据采集中，请运行满20分钟后查看"
+            or "近7天数据采集中，请运行满12小时后查看"
         ui_draw.drawText(chartX + math.floor((chartW - unicode.wlen(tip)) / 2),
             chartY + math.floor(chartH / 2), tip, UI.COLORS.TEXT_YELLOW)
         return

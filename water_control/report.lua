@@ -1,5 +1,5 @@
 -- report.lua
--- 历史数据采样、小时/天级聚合
+-- 历史数据采样、定时快照（近24小时：10分钟粒度；近7天：6小时粒度）
 
 local computer = require("computer")
 local cfgModule = require("config")

@@ -86,10 +86,10 @@ local CONST = {
     MIN_STOCK_MULTIPLIER = 2,
     STOCK_PER_PARALLEL = 1000,
     REPORT_CONST = {
-        HOUR_INTERVAL = 600,
-        MAX_HOUR_POINTS = 144,
-        DAY_INTERVAL = 21600,
-        MAX_DAY_POINTS = 28
+        HOUR_INTERVAL = 600,      -- 10分钟一个采样点
+        MAX_HOUR_POINTS = 144,    -- 共覆盖近24小时
+        DAY_INTERVAL = 21600,     -- 6小时一个采样点
+        MAX_DAY_POINTS = 28       -- 共覆盖近7天
     }
 }
 
