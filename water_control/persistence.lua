@@ -24,11 +24,18 @@ function persistence.save()
         saveUptime = computer.uptime()
     }
 
+    -- 先写临时文件再替换正式存档，避免写入中断导致唯一存档损坏
     local ok, err = pcall(function()
-        local f = io.open(SAVE_FILE, "w")
-        if not f then error("无法打开保存文件") end
+        local tmpFile = SAVE_FILE .. ".tmp"
+        local f = io.open(tmpFile, "w")
+        if not f then error("无法打开临时保存文件") end
         f:write(serialization.serialize(data))
         f:close()
+        if filesystem.exists(SAVE_FILE) then
+            filesystem.remove(SAVE_FILE)
+        end
+        local renamed, renameErr = filesystem.rename(tmpFile, SAVE_FILE)
+        if not renamed then error("存档替换失败: " .. tostring(renameErr)) end
     end)
     return ok, err
 end
@@ -85,7 +92,7 @@ function persistence.load()
         UI.lastSampleTime = data.lastSampleTime + (now - (data.saveUptime or 0))
     end
 
-    -- 恢复小时级聚合数据并平移时间戳
+    -- 恢复近24小时报表数据并平移时间戳
     if type(data.hourData) == "table" and #data.hourData > 0 then
         CONFIG.REPORT.HOUR_DATA = data.hourData
         while #CONFIG.REPORT.HOUR_DATA > CONST.REPORT_CONST.MAX_HOUR_POINTS do
@@ -101,7 +108,7 @@ function persistence.load()
         CONFIG.REPORT.lastHourAggTime = data.lastHourAggTime + (now - (data.saveUptime or 0))
     end
 
-    -- 恢复天级聚合数据并平移时间戳
+    -- 恢复近7天报表数据并平移时间戳
     if type(data.dayData) == "table" and #data.dayData > 0 then
         CONFIG.REPORT.DAY_DATA = data.dayData
         while #CONFIG.REPORT.DAY_DATA > CONST.REPORT_CONST.MAX_DAY_POINTS do
