@@ -38,7 +38,8 @@ end
 function scheduler.checkMaterialSufficient(targetLevel)
     if targetLevel == 1 then return true end
     local inputLevel = targetLevel - 1
-    local inputFluid = CONST.FLUID_NAMES[inputLevel]
+    local cfg = CONFIG.CACHED_CONFIG[inputLevel]
+    local inputFluid = (cfg and cfg.fluidId) or CONST.FLUID_NAMES[inputLevel]
     local currentStock = fluid.getAmount(inputFluid)
     local totalParallel = CONFIG.CALCULATED.LEVEL_TOTAL_PARALLEL[targetLevel] or 0
     return totalParallel > 0 and currentStock > totalParallel * CONST.STOCK_PER_PARALLEL
