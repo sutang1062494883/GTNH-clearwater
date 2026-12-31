@@ -1,5 +1,5 @@
 -- ui_draw.lua
--- UI 基础绘制 + 统一解耦读取 + 脏区域重绘调度器
+-- 旧 monitor 分支的只读界面；v2 主控和镜像使用 dashboard。
 local unicode = require("unicode")
 local computer = require("computer")
 local cfgModule = require("config")
@@ -36,7 +36,7 @@ function ui_draw.getFluidAmount(fluidName)
         local v = UI._runtime.fluidCache[clean]
         if v ~= nil then return v end
     end
-    if fluid then return fluid.getAmount(fluidName) end
+    if fluid then return fluid.getAmount(fluidName) or 0 end
     return 0
 end
 function ui_draw.getPlantRunning()
@@ -241,9 +241,8 @@ function ui_draw.drawControlPanel()
     -- 接口情况（仅显示连接状态）
     y = y + 1
     local meConnected = false
-    if machine and machine.getMEInterfaceStatus then
-        meConnected = machine.getMEInterfaceStatus()
-    end
+    if UI._runtime.enabled then meConnected = UI._runtime.meConnected
+    elseif machine and machine.getMEInterfaceStatus then meConnected = machine.getMEInterfaceStatus() end
     ui_draw.drawText(area.x+2, y, "接口情况：", UI.COLORS.TEXT)
     local connText = meConnected and "已连接" or "未连接"
     local connColor = meConnected and UI.COLORS.TEXT_GREEN or UI.COLORS.TEXT_RED
@@ -579,9 +578,8 @@ local function fp_tabBar()     return UI.currentTab or "" end
 local function fp_control()
     local sr = ui_draw.getScanResult()
     local meConn = 0
-    if machine and machine.getMEInterfaceStatus then
-        meConn = machine.getMEInterfaceStatus() and 1 or 0
-    end
+    if UI._runtime.enabled then meConn = UI._runtime.meConnected and 1 or 0
+    elseif machine and machine.getMEInterfaceStatus then meConn = machine.getMEInterfaceStatus() and 1 or 0 end
     local bcEnabled = CONFIG.SYNC and CONFIG.SYNC.BROADCAST_ENABLED ~= false
     return table.concat({
         UI.fullPowerMode and 1 or 0,

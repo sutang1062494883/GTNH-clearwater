@@ -11,16 +11,23 @@ local net = {}
 local modem = nil
 
 function net.initialize()
-    local ok_list, addr = pcall(component.list, "modem")
-    if ok_list and addr then addr = addr() end
-    if not addr then
-        return false, "[网络] 未检测到无线网卡(modem)"
+    modem = nil
+    local ok, card = pcall(function()
+        for addr in component.list("modem", true) do
+            local dev = component.proxy(addr)
+            if dev then return dev end
+        end
+    end)
+    if not ok or not card then return false, "[网络] 未检测到网卡" end
+    local opened, result = pcall(card.open, CONFIG.SYNC.PORT)
+    if not opened or result == false then
+        local read, active = pcall(card.isOpen, CONFIG.SYNC.PORT)
+        if not read or not active then return false, "[网络] 无法打开同步端口" end
     end
-    modem = component.proxy(addr)
-    pcall(modem.open, CONFIG.SYNC.PORT)
-    if modem.isWireless and modem.isWireless() then
-        pcall(modem.setStrength, modem.maxStrength and modem.maxStrength() or 400)
-    end
+    modem = card
+    pcall(function()
+        if modem.isWireless() then modem.setStrength(modem.maxStrength and modem.maxStrength() or 400) end
+    end)
     return true, "[网络] 无线网卡就绪，频道 " .. tostring(CONFIG.SYNC.PORT)
 end
 
@@ -32,21 +39,33 @@ function net.broadcast(seq, payload)
     local magic = CONFIG.SYNC.PROTOCOL_MAGIC
     local ver = CONFIG.SYNC.VERSION
     local fragSize = CONFIG.SYNC.FRAG_PAYLOAD
-    local total = math.max(1, math.ceil(#payload / fragSize))
-    for idx = 1, total do
-        local chunk = payload:sub((idx - 1) * fragSize + 1, idx * fragSize)
-        pcall(modem.broadcast, CONFIG.SYNC.PORT, magic, seq, idx, total, ver, chunk)
+    local chunks, first = {}, 1
+    repeat
+        local last = math.min(#payload, first + fragSize - 1)
+        while last > first and last < #payload and payload:byte(last + 1) >= 128 and payload:byte(last + 1) < 192 do
+            last = last - 1
+        end
+        chunks[#chunks + 1] = payload:sub(first, last)
+        first = last + 1
+    until first > #payload
+    local total = #chunks
+    if total > 128 then return false end
+    for idx, chunk in ipairs(chunks) do
+        local ok, sent = pcall(modem.broadcast, CONFIG.SYNC.PORT, magic, seq, idx, total, ver, chunk)
+        if not ok or sent == false then return false end
     end
     return true
 end
 
 local reassembly = {}
 
-function net.feedMessage(magic, seq, idx, total, ver, chunk)
+function net.feedMessage(magic, seq, idx, total, ver, chunk, sender)
     if magic ~= CONFIG.SYNC.PROTOCOL_MAGIC then return nil end
     if ver ~= CONFIG.SYNC.VERSION then return nil end
     seq = tonumber(seq); idx = tonumber(idx); total = tonumber(total)
-    if not (seq and idx and total) then return nil end
+    if not (seq and idx and total) or idx % 1 ~= 0 or total % 1 ~= 0 or idx < 1 or idx > total
+        or total > 128 or type(chunk) ~= "string" or #chunk > CONFIG.SYNC.FRAG_PAYLOAD then return nil end
+    seq = tostring(sender or "") .. ":" .. tostring(seq)
 
     local now = computer.uptime()
     local bucket = reassembly[seq]

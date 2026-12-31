@@ -1,176 +1,111 @@
--- main.lua
-local srcPath = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
-local appDir = srcPath:match("^(.*)[/\\][^/\\]*$") or ""
-if appDir ~= "" then
-    package.path = appDir .. "/?.lua;" .. appDir .. "/?/init.lua;" .. package.path
+local opts = ...
+if type(opts) ~= "table" then opts = {} end
+local dir = opts.dir or debug.getinfo(1, "S").source:gsub("^@", ""):match("^(.*)/main%.lua$") or "."
+local original, loaded = package.path, {}
+local modules = {"config", "utils", "ui_config", "report", "persistence", "machine", "fluid", "net", "sync",
+    "alert", "scheduler", "controller", "water_pages", "water_analysis", "dashboard", "render", "vram", "layout", "theme", "widgets"}
+for _, name in ipairs(modules) do
+    loaded[name], package.loaded[name] = package.loaded[name], nil
 end
+package.path = dir .. "/?.lua;" .. original
 
-local computer = require("computer")
-local event = require("event")
-local cfgModule = require("config")
-if type(cfgModule) ~= "table" then
-    error("[致命] 配置模块加载失败：config.lua 可能为空或被截断，请重新运行安装器")
-end
-local CONFIG = cfgModule.CONFIG
-local fluid = require("fluid")
-local machine = require("machine")
-local scheduler = require("scheduler")
-local report = require("report")
-local net = require("net")
-local sync = require("sync")
-local persistence = require("persistence")
-local UI = require("ui_config")
-local ui_draw = require("ui_draw")
-local interaction = require("interaction")
-UI.readonly = false
-local function redrawAll(force) ui_draw.renderAll(force) end
-local function mainLoop()
-    UI._lastFluidQuery = 0
-    UI.lastTick = computer.uptime()
-    UI.lastSampleTime = computer.uptime()
-    UI._lastBroadcast = 0
-    UI._syncSeq = 0
-    UI._lastPersistSave = 0
-    while true do
-        if fluid.beginFrame then fluid.beginFrame() end
-        local eventName, _, x, y = event.pull(1)
-        if fluid.prefetch and CONFIG.FLUID_CACHE.PREFETCH then
-            local qNow = computer.uptime()
-            local qInt = (CONFIG.FLUID_CACHE.QUERY_INTERVAL) or 5.0
-            if qNow - UI._lastFluidQuery >= qInt then
-                UI._lastFluidQuery = qNow
-                pcall(fluid.prefetch)
-            end
-        end
-        if eventName == "touch" then
-            interaction.handleClick(x, y, redrawAll)
-        elseif eventName == "interrupted" then
-            scheduler.shutdownAll()
-            -- 退出前强制保存历史数据
-            pcall(persistence.save)
-            UI.gpu.setBackground(0x000000)
-            UI.gpu.setForeground(0xffffff)
-            UI.gpu.fill(1,1,UI.W,UI.H," ")
-            UI.gpu.set(1,1,"系统已退出，历史数据已保存")
-            return
-        end
-        pcall(report.sampleFluidHistory)
-        -- 图表详情自动返回总览
-        if UI.currentTab == "overview" and UI.chartMode == "detail"
-            and computer.uptime() - UI.detailSwitchTime >= 20 then
-            UI.chartMode = "overview"
-            UI.currentDetailLevel = nil
-        end
-        -- 并行详情自动返回概况
-        if UI.parallelMode == "detail" and UI.parallelDetailLevel
-            and computer.uptime() - UI.parallelDetailSwitchTime >= 20 then
-            UI.parallelMode = "overview"
-            UI.parallelDetailLevel = nil
-        end
+local computer, event, component = require("computer"), require("event"), require("component")
+local app, backend, gpu
+local function receiver()
+    local net, sync = require("net"), require("sync")
+    local cfg = require("config")
+    local port = cfg.CONFIG.SYNC.PORT
+    local current, last, source
+    local self = {}
+    function self.boot() net.initialize() end
+    function self.command() return false, "只读监控端" end
+    function self.message(ev)
+        if ev[4] ~= port then return false end
         local now = computer.uptime()
-        local interval = ui_draw.getPlantRunning()
-            and CONFIG.CHECK_INTERVAL_RUNNING or CONFIG.CHECK_INTERVAL_STOPPED
-        local businessTick = UI.systemRunning and (now - UI.lastTick >= interval)
-        if businessTick then
-            UI.lastTick = now
-            if fluid.prefetch and CONFIG.FLUID_CACHE.PREFETCH then pcall(fluid.prefetch) end
-            local ok, err = pcall(function()
-                machine.loadCacheConfigFromRequesters()
-                machine.updateMinimumStocks()
-                report.aggregateReportData()
-                -- 数据聚合后自动存档（限频：默认 30 秒一次，避免频繁整表写盘拖慢主循环）
-                if now - UI._lastPersistSave >= (CONFIG.PERSIST_SAVE_INTERVAL or 30) then
-                    UI._lastPersistSave = now
-                    pcall(persistence.save)
-                end
-                local _, logMsg = scheduler.monitorPlantStatus()
-                if logMsg then ui_draw.appendLog(logMsg) end
-                if not CONFIG.IS_PLANT_SHUTDOWN_FROM_RUNNING then
-                    local lowestLevel = scheduler.getLowestShortageLevel()
-                    if lowestLevel then
-                        local allocationPlan = scheduler.calculateMultiLevelAllocation(lowestLevel)
-                        if not scheduler.isAllocationSame(CONFIG.LAST_ACTIVE_LEVEL, allocationPlan) then
-                            scheduler.startProductionByAllocation(allocationPlan)
-                            if type(allocationPlan) == "table" and next(allocationPlan) then
-                                local levels = {}
-                                for l in pairs(allocationPlan) do table.insert(levels, l) end
-                                table.sort(levels)
-                                ui_draw.appendLog("[调度] 更新生产方案，开启等级：T" .. table.concat(levels, " T"))
-                            end
-                        end
-                    else
-                        if CONFIG.LAST_ACTIVE_LEVEL and next(CONFIG.LAST_ACTIVE_LEVEL) then
-                            scheduler.shutdownAll()
-                            ui_draw.appendLog("[调度] 所有等级水量充足，已关闭全部机器")
-                        end
-                    end
-                end
-            end)
-            if not ok then ui_draw.appendLog("[错误] 运行异常: " .. tostring(err)) end
+        if last and now-last<15 and source~=ev[3] then return false end
+        local packet = net.feedMessage(ev[6],ev[7],ev[8],ev[9],ev[10],ev[11],ev[3])
+        if not packet then return false end
+        local data = sync.unserialize(packet)
+        if not data or type(data.water) ~= "table" or type(data.water.levels) ~= "table" or #data.water.levels ~= 8 then return false end
+        if type(data.REPORT) ~= "table" or type(data.water.devices) ~= "table" or type(data.water.alerts) ~= "table" then return false end
+        current, last, source = data.water, now, ev[3]
+        current.readonly, current.logs, current.stale = true, data.logLines or {}, false
+        current.history = {recent=data.historyData or {}, hour=data.REPORT.HOUR_DATA, day=data.REPORT.DAY_DATA}
+        return true
+    end
+    function self.snapshot()
+        if current then
+            current.stale = computer.uptime() - last >= 15
+            return current
         end
-        if fluid.endFrame then fluid.endFrame() end
-        local syncNow = computer.uptime()
-        -- 无线广播开关：关闭时不发送任何广播（镜像端会停留在关闭前的数据）
-        if net.isReady()
-            and CONFIG.SYNC.BROADCAST_ENABLED ~= false
-            and syncNow - UI._lastBroadcast >= CONFIG.SYNC.BROADCAST_INTERVAL then
-            UI._lastBroadcast = syncNow
-            pcall(function()
-                UI._runtime = UI._runtime or {}
-                UI._runtime.plantRunning = ui_draw.getPlantRunning()
-                UI._runtime.scanResult = ui_draw.getScanResult()
-                UI._runtime.fluidCache = fluid.dumpCache and fluid.dumpCache() or {}
-                local snap = sync.collectSnapshot(UI._runtime)
-                local str = sync.serialize(snap)
-                net.broadcast(UI._syncSeq, str)
-                UI._syncSeq = UI._syncSeq + 1
-            end)
+        local empty = {time=0, readonly=true, reason="等待同步", levels={}, alerts={}, devices={}, history={recent={},hour={},day={}},
+            logs={net.isReady() and ("等待 v2.0 主控广播 / 端口 " .. port) or "请接入网卡并开启主控广播"},
+            power=0, budget=0, used=0, percent=90, powerPercent=100, timeout=300, retry=3, pause=300}
+        for i,name in ipairs(cfg.CONST.STAGES) do
+            empty.levels[i]={level=i, name=name, goal=0, target=0, min=0, source="auto", restart=90, status="等待", reason="等待同步",
+                count=0, active=0, allowed=0, parallel=0, power=0, limit=0, remaining=0, severity="idle"}
         end
-        ui_draw.renderAll()
+        empty.waiting = true
+        return empty
+    end
+    function self.tick(_,_,rescan)
+        if rescan then net.initialize() end
+        net.gcReassembly()
+    end
+    function self.shutdown() return true end
+    return self
+end
+
+local function run()
+    gpu = component.gpu
+    if not gpu.getScreen() and component.isAvailable("screen") then gpu.bind(component.screen.address) end
+    backend = opts.readonly and receiver() or require("controller").new()
+    backend.boot()
+    app = require("dashboard").new(gpu,backend.command)
+    local lastDraw, dirty, lastIdle = -math.huge, true, 0
+    while true do
+        local now = computer.uptime()
+        if dirty or now-lastDraw >= 1 then
+            local ok, err = pcall(app.render,backend.snapshot())
+            if not ok then
+                app.lastError = tostring(err)
+                app.dc:safeScreen(app.lastError)
+            end
+            lastDraw, dirty = now, false
+        elseif now-lastIdle>=0.1 and not app.lastError then
+            lastIdle = now
+            local ok,err = pcall(app.idle)
+            if not ok then app.lastError=tostring(err) end
+        end
+        local ev = {event.pull(app.dc.cache.job and 0.1 or 0.4)}
+        local name, typ = ev[1], ev[3]
+        if name == "interrupted" then return end
+        local rescan = (name == "component_added" or name == "component_removed") and
+            (typ == "gt_machine" or typ == "modem" or typ == "level_maintainer" or typ == "fluid_interface" or typ == "me_dual_interface" or typ == "me_interface")
+        if name == "modem_message" and opts.readonly then
+            dirty = backend.message(ev)
+        elseif name == "touch" or name == "key_down" or name == "clipboard" then
+            dirty = app.input(name,ev[2],ev[3],ev[4])
+        end
+        backend.tick(computer.uptime(),false,rescan)
+        dirty = dirty or rescan
     end
 end
-local function main()
-    local maxW, maxH = UI.gpu.maxResolution()
-    UI.gpu.setResolution(math.min(maxW, 160), math.min(maxH, 50))
-    ui_draw.calculateLayout()
-    local fluidOk, fluidMsg = fluid.initialize()
-    ui_draw.appendLog(fluidMsg)
-    local netOk, netMsg = net.initialize()
-    ui_draw.appendLog(netMsg)
-    local machineOk, machineMsg = machine.initializeMachinesAndPower()
-    if not machineOk then
-        ui_draw.appendLog("[致命错误] 核心硬件初始化失败，程序无法运行")
-        ui_draw.renderAll(true)
-        return
-    end
-    ui_draw.appendLog(machineMsg)
-    machine.loadCacheConfigFromRequesters()
-    machine.calculateAndSaveLevelParams()
-    machine.updateMinimumStocks()
 
-    -- 优先加载历史存档
-    local loadOk, loadMsg = persistence.load()
-    ui_draw.appendLog(loadMsg)
-    if not loadOk then
-        report.initTimeBase()
-    end
-
-    -- 【关键修复】先预取一次流体数据，确保首次采样数值准确
-    pcall(fluid.prefetch)
-    report.sampleFluidHistory(true)
-
-    ui_draw.appendLog("[系统] 净化水线总控系统加载完成")
-    ui_draw.appendLog("[提示] 点击【启动系统】开始自动运行")
-    ui_draw.appendLog("[提示] 点击顶部标签切换总览/详细报表")
-    ui_draw.appendLog("[提示] 点击水等级行查看具体水量变化趋势")
-    ui_draw.appendLog("[提示] 点击并行总览对应等级区域查看具体并行")
-    ui_draw.renderAll(true)
-    mainLoop()
+local ok,why = xpcall(run, debug.traceback)
+local closed, saved = true, true
+if backend then closed, saved = pcall(backend.shutdown) end
+if app then app.dc:shutdown() end
+package.path = original
+for _, name in ipairs(modules) do package.loaded[name] = loaded[name] end
+if gpu then
+    pcall(function()
+        gpu.setBackground(0x000000)
+        gpu.setForeground(0xffffff)
+        local w,h=gpu.getResolution()
+        gpu.fill(1,1,w,h," ")
+        gpu.set(1,1,opts.readonly and "净水监控端已退出" or "净水总控已退出")
+    end)
 end
-local ok, err = xpcall(main, debug.traceback)
-if not ok then
-    UI.gpu.setBackground(0x000000)
-    UI.gpu.setForeground(0xff0000)
-    UI.gpu.fill(1,1,UI.W,UI.H," ")
-    UI.gpu.set(1,1,"程序崩溃: " .. tostring(err))
-end
+if not ok then error(why,0) end
+if not closed or not saved then error("退出时保存或停机异常，请检查设备及存档",0) end

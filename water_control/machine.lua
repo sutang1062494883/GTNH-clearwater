@@ -1,264 +1,274 @@
 -- machine.lua
--- 机器扫描、功率计算、等级参数计算
-
+-- 设备扫描与实测状态；建议并行只保存在 CONFIG.CALCULATED。
 local component = require("component")
 local computer = require("computer")
 local cfgModule = require("config")
-local CONFIG = cfgModule.CONFIG
-local CONST = cfgModule.CONST
+local CONFIG, CONST = cfgModule.CONFIG, cfgModule.CONST
 local utils = require("utils")
+local fluid = require("fluid")
+local oc = fluid.oc
 
 local machine = {}
-
-local machines = {}
+local machines, devices = {}, {}
 for level = 0, 8 do machines[level] = { proxies = {} } end
+local scanResult = { total = 0, host = 0, units = {} }
+local STATS_INTERVAL = 10
+local lastStats, polled
 
-local MACHINE_SCAN_RESULT = { total = 0, host = 0, units = {} }
-
--- 传感器信息缓存（避免频繁调用）
-local statsCache = {}
-local STATS_CACHE_TTL = 10  -- 秒（原 5 秒，放宽以降低传感器轮询频率）
-
--- ★ 每个等级最近一次有效的并行数（>1 才认为是有效）
-local lastValidParallel = {}
-
--- ★ ME 接口连接状态缓存（原每帧 component.list + proxy 调用）
-local meStatusCache = nil
-local meStatusCacheTime = 0
-local ME_STATUS_CACHE_TTL = 3   -- 秒
-
--- ★ 净水主机运行状态缓存（原每帧组件调用）
-local plantRunningCache = nil
-local plantRunningCacheTime = 0
-local PLANT_RUNNING_CACHE_TTL = 2  -- 秒
-
+function machine.devices() return devices end
 function machine.getMachines() return machines end
-function machine.getScanResult() return MACHINE_SCAN_RESULT end
+function machine.getScanResult() return scanResult end
+function machine.getMEInterfaceStatus() return fluid.isConnected() end
 
--- 清除传感器缓存（刷新时调用）
 function machine.invalidateStatsCache()
-    statsCache = {}
-    meStatusCache = nil
-    -- 注意：不清除 lastValidParallel，保留历史有效值
+    lastStats, polled = nil, false
+    for _, device in ipairs(devices) do
+        device.parallel, device.success = nil, nil
+    end
 end
 
--- 获取ME接口连接状态（只返回 connected，带 3 秒缓存）
-function machine.getMEInterfaceStatus()
-    local now = computer.uptime()
-    if meStatusCache ~= nil and now - meStatusCacheTime < ME_STATUS_CACHE_TTL then
-        return meStatusCache
-    end
+local function readBoolean(proxy, method)
+    local value, reason = oc.call(proxy, method)
+    if type(value) == "boolean" then return value end
+    return nil, tostring(reason or (method .. " 未返回布尔值"))
+end
 
-    local candidates = {"fluid_interface", "me_dual_interface", "me_interface"}
-    local address = nil
-    for _, compType in ipairs(candidates) do
-        local ok_list, iter = pcall(component.list, compType)
-        if ok_list and iter then
-            address = iter()
-            if address then break end
-        end
-    end
+local function parseParallel(line)
+    local start = line:find("parallel") or line:find("并行") or line:find("并联")
+    if not start then return nil end
+    local prefix = line:sub(1, start - 1)
+    if prefix:find("max") or prefix:find("最大") or prefix:find("上限") or prefix:find("建议")
+        or prefix:find("suggest") or prefix:find("limit") then return nil end
+    local suffix = line:sub(start):gsub("^parallels?", ""):gsub("^并行", ""):gsub("^并联", "")
+    suffix = suffix:gsub("^%s*count", ""):gsub("^数量", ""):gsub("^数", "")
+    local text, rest = suffix:match("^%s*[:=]?%s*x?%s*([%d,%.]+)%s*(.*)")
+    if not text or rest:sub(1, 1) == "%" then return nil end
+    local n = tonumber((text:gsub(",", "")))
+    if n and n >= 1 and n <= CONST.MAX_SINGLE_PARALLEL and n == math.floor(n) then return n end
+end
 
-    local connected = false
-    if address then
-        connected = true
-        local proxy = component.proxy(address)
-        if proxy then
-            local statusMethods = {"isConnected", "getNetworkState", "getNetworkStatus"}
-            for _, method in ipairs(statusMethods) do
-                if type(proxy[method]) == "function" then
-                    local ok, res = pcall(proxy[method], proxy)
-                    if ok then
-                        if type(res) == "boolean" then
-                            connected = res
-                        elseif type(res) == "table" then
-                            connected = res.connected ~= false
-                        end
-                        break
-                    end
+local function parseSuccess(line)
+    local suffix = line:match("success(.*)") or line:match("成功(.*)")
+    if not suffix then return nil end
+    suffix = suffix:gsub("^%s*rate", ""):gsub("^%s*chance", ""):gsub("^率", ""):gsub("^概率", "")
+    local text = suffix:match("^%s*[:=]?%s*([+-]?%d+%.?%d*)")
+    local n = tonumber(text)
+    if n and n >= 0 and n <= 100 then return n end
+end
+
+local function readStats(proxy)
+    local lines, state, first = oc.call(proxy, "getSensorInformation")
+    if not lines then return nil, nil end
+    local success, parallel
+    local ok = oc.each(lines, function(key, line)
+        if line == nil then line = key end
+        if type(line) ~= "string" then return end
+        local clean = line:gsub("§.", ""):gsub("：", ":"):gsub("％", "%%"):lower()
+        success = success or parseSuccess(clean)
+        parallel = parallel or parseParallel(clean)
+    end, state, first)
+    if ok then return success, parallel end
+    return nil, nil
+end
+
+local function refreshStats(now, force)
+    if not force and lastStats and now >= lastStats and now - lastStats < STATS_INTERVAL then return end
+    for _, device in ipairs(devices) do
+        if device.level ~= nil then device.success, device.parallel = readStats(device.proxy) end
+    end
+    lastStats = now
+end
+
+function machine.poll(now, forceStats)
+    for _, device in ipairs(devices) do
+        local proxy = device.proxy
+        if device.kind == "requester" then
+            device.active = readBoolean(proxy, "active")
+        else
+            device.active = readBoolean(proxy, "isMachineActive")
+            device.allowed = readBoolean(proxy, "isWorkAllowed")
+            device.progress, device.duration = nil, nil
+            if device.kind == "unit" and device.active then
+                local duration = oc.call(proxy, "getWorkMaxProgress")
+                local progress = oc.call(proxy, "getWorkProgress")
+                if type(duration) == "number" and duration > 0 and type(progress) == "number" then
+                    device.progress, device.duration = progress, duration
                 end
             end
         end
     end
-
-    meStatusCache = connected
-    meStatusCacheTime = now
-    return connected
+    refreshStats(now or computer.uptime(), forceStats)
+    polled = true
+    return devices
 end
 
--- 读取某等级第一台机器的成功率和实际并行数（带缓存）
 function machine.getMachineStats(level)
-    local now = computer.uptime()
-    local cache = statsCache[level]
-    if cache and now - cache.time < STATS_CACHE_TTL then
-        return cache.successRate, cache.actualParallel
-    end
-
-    local successRate, actualParallel = nil, nil
-    local proxies = machines[level] and machines[level].proxies
-    if proxies then
-        for _, proxy in ipairs(proxies) do
-            if proxy.getSensorInformation then
-                local ok, result = pcall(proxy.getSensorInformation)
-                if ok and type(result) == "table" then
-                    for _, line in ipairs(result) do
-                        local clean = line:gsub("§.", "")
-                        local lowerLine = clean:lower()
-
-                        -- 解析成功率：只从包含 success/成功率/成功 的行中提取，且优先带 %
-                        if successRate == nil then
-                            if lowerLine:find("success") or lowerLine:find("成功率") or lowerLine:find("成功") then
-                                local num = clean:match("(%d+%.?%d*)%s*%%")
-                                if num then
-                                    successRate = tonumber(num)
-                                else
-                                    num = clean:match("(%d+%.?%d*)")
-                                    if num then successRate = tonumber(num) end
-                                end
-                            end
-                        end
-
-                        -- 解析并行数（修复误抓问题）
-                        if actualParallel == nil then
-                            local isParallelLine = lowerLine:find("parallel") or lowerLine:find("并行") or lowerLine:find("并联")
-                            if isParallelLine then
-                                -- 跳过含 machine/count/机器/数量 的行，避免误抓 “Parallel machine count: 5”
-                                local hasOtherInfo = lowerLine:find("machine") or lowerLine:find("count")
-                                    or lowerLine:find("机器") or lowerLine:find("数量")
-                                if not hasOtherInfo then
-                                    local numStr = clean:match("parallel%s*[:：]?%s*([%d,]+)")
-                                        or clean:match("并行%s*[:：]?%s*([%d,]+)")
-                                        or clean:match("并联%s*[:：]?%s*([%d,]+)")
-                                    -- 宽松匹配：但排除含 % 的行（避免与成功率混淆）
-                                    if not numStr and not clean:find("%%") then
-                                        numStr = clean:match("([%d,]+)")
-                                    end
-                                    if numStr then
-                                        numStr = numStr:gsub(",", "")
-                                        local num = tonumber(numStr)
-                                        if num and num > 0 and num <= CONST.MAX_SINGLE_PARALLEL then
-                                            actualParallel = num
-                                        end
-                                    end
-                                end
-                            end
-                        end
-
-                        if successRate and actualParallel then break end
-                    end
-                end
-            end
-            if successRate and actualParallel then break end
+    if not polled then refreshStats(computer.uptime()) end
+    for _, device in ipairs(devices) do
+        if device.level == level and (device.success ~= nil or device.parallel ~= nil) then
+            return device.success, device.parallel
         end
     end
+    return nil, nil
+end
 
-    -- 只接受 >1 的并行数为有效值，否则保留上次有效值
-    local effectiveParallel
-    if actualParallel and actualParallel > 1 then
-        lastValidParallel[level] = actualParallel
-        effectiveParallel = actualParallel
-    else
-        effectiveParallel = lastValidParallel[level]  -- 可能为 nil
+function machine.isWaterPlantRunning()
+    local found, failure = false, nil
+    for _, device in ipairs(devices) do
+        if device.kind == "plant" then
+            found = true
+            local active, reason = readBoolean(device.proxy, "isMachineActive")
+            device.active = active
+            if active == true then return true end
+            if reason then failure = device.address .. ": " .. reason end
+        end
     end
+    if not found then return false, "未检测到净水厂主机" end
+    return false, failure
+end
 
-    -- 缓存时使用 effectiveParallel，而不是 actualParallel
-    if successRate ~= nil or effectiveParallel ~= nil then
-        statsCache[level] = { successRate = successRate, actualParallel = effectiveParallel, time = now }
+local MAX_POWER = 9007199254740991
+
+local function positive(value)
+    return type(value) == "number" and value > 0 and value < math.huge
+end
+
+local function energyPower(proxy, name)
+    local divisor
+    if name:find("hatch.energytunnel", 1, true) then
+        divisor = 24
+    elseif name:find("hatch.energywirelesstunnel", 1, true) then
+        local tier = tonumber(name:match("tunnel(%d+)"))
+        local voltage = oc.call(proxy, "getInputVoltage")
+        if positive(tier) and positive(voltage) then
+            return 256 * 4 ^ (tier - 1) * voltage
+        end
+        divisor = 4000
+    elseif name:find("hatch.energymulti", 1, true) or name:find("hatch.energywirelessmulti", 1, true) then
+        local amps = tonumber(name:match("multi(%d+)") or name:match("tier%.(%d+)"))
+        local voltage = oc.call(proxy, "getInputVoltage")
+        if positive(amps) and positive(voltage) then return 1.0 * amps * voltage end
     end
-    return successRate, effectiveParallel
+    if divisor then
+        local capacity = oc.call(proxy, "getEUCapacity")
+        if positive(capacity) then return math.floor(capacity / divisor) end
+    end
+end
+
+local function scanGT(register)
+    local total, skipped = 0, 0
+    local addresses, reason = oc.addresses("gt_machine")
+    for _, address in ipairs(addresses or {}) do
+        local proxy = oc.call(component, "proxy", address)
+        local name = proxy and oc.call(proxy, "getName")
+        if type(name) ~= "string" then
+            skipped = skipped + 1
+        else
+            local level = CONST.MACHINE_NAMES[name]
+            local kind, power
+            if level ~= nil then
+                kind = level == 0 and "plant" or "unit"
+            elseif name:find("hatch.energy", 1, true) then
+                kind = "energy"
+                power = energyPower(proxy, name)
+                if positive(power) and power <= MAX_POWER - total and power == math.floor(power) then
+                    power = math.floor(power)
+                    total = total + power
+                else
+                    power = nil
+                    skipped = skipped + 1
+                end
+            end
+            if kind and register then
+                register({kind = kind, level = level, address = address, proxy = proxy, name = name, power = power})
+            end
+        end
+    end
+    CONFIG.TOTAL_POWER = total
+    return total, skipped, reason
 end
 
 function machine.scanAndCalculateTotalPower()
-    local totalPower = 0
-    local hasValidEnergyHatch = false
-    for address, _ in component.list("gt_machine") do
-        local proxy = component.proxy(address)
-        if not proxy then goto continue end
-        local success, machineName = pcall(proxy.getName)
-        if not success then goto continue end
-        if machineName:find("hatch.energytunnel") then
-            -- ★ 补 pcall，防止某个 proxy 缺方法导致整个程序崩溃
-            local okCap, cap = pcall(proxy.getEUCapacity)
-            if okCap and type(cap) == "number" then
-                totalPower = totalPower + math.floor(cap / 24)
-                hasValidEnergyHatch = true
-            end
-        elseif machineName:find("hatch.energywirelesstunnel") then
-            local ampLevel = tonumber(machineName:match("tunnel(%d+)"))
-            local okV, inputVoltage = pcall(proxy.getInputVoltage)
-            if ampLevel and ampLevel >= 1 and okV and inputVoltage and inputVoltage > 0 then
-                local ampNum = 256 * math.pow(4, ampLevel - 1)
-                totalPower = totalPower + ampNum * inputVoltage
-                hasValidEnergyHatch = true
-            else
-                local okCap, cap = pcall(proxy.getEUCapacity)
-                if okCap and type(cap) == "number" then
-                    totalPower = totalPower + math.floor(cap / 4000)
-                    hasValidEnergyHatch = true
-                end
-            end
-        elseif machineName:find("hatch.energymulti") or machineName:find("hatch.energywirelessmulti") then
-            local multiNum = tonumber(machineName:match("multi(%d+)") or machineName:match("tier.(%d+)"))
-            local okV, inputVoltage = pcall(proxy.getInputVoltage)
-            if multiNum and okV and inputVoltage and inputVoltage > 0 then
-                totalPower = totalPower + multiNum * inputVoltage
-                hasValidEnergyHatch = true
-            end
-        end
-        ::continue::
+    local total = scanGT()
+    return total > 0, total
+end
+
+local function registerDevice(device)
+    devices[#devices + 1] = device
+    local level = device.level
+    if level ~= nil then
+        local proxies = machines[level].proxies
+        proxies[#proxies + 1] = device.proxy
+        scanResult.total = scanResult.total + 1
+        scanResult.units[level] = (scanResult.units[level] or 0) + 1
+        if level == 0 then scanResult.host = scanResult.host + 1 end
     end
-    CONFIG.TOTAL_POWER = totalPower
-    return hasValidEnergyHatch, totalPower
 end
 
 function machine.initializeMachinesAndPower()
     for level = 0, 8 do machines[level].proxies = {} end
-    MACHINE_SCAN_RESULT = { total = 0, host = 0, units = {} }
-    for address, _ in component.list("gt_machine") do
-        local proxy = component.proxy(address)
-        if not proxy then goto continue end
-        local success, machineName = pcall(proxy.getName)
-        if not success then goto continue end
-        local level = CONST.MACHINE_NAMES[machineName]
-        if level then
-            table.insert(machines[level].proxies, proxy)
-            MACHINE_SCAN_RESULT.total = MACHINE_SCAN_RESULT.total + 1
-            MACHINE_SCAN_RESULT.units[level] = (MACHINE_SCAN_RESULT.units[level] or 0) + 1
-            if level == 0 then MACHINE_SCAN_RESULT.host = MACHINE_SCAN_RESULT.host + 1 end
+    devices, lastStats, polled = {}, nil, false
+    scanResult = { total = 0, host = 0, units = {} }
+    local total, skipped, gtError = scanGT(registerDevice)
+    local addresses, requesterError = oc.addresses("level_maintainer")
+    for _, address in ipairs(addresses or {}) do
+        local proxy = oc.call(component, "proxy", address)
+        if proxy then
+            registerDevice({kind = "requester", address = address, proxy = proxy, name = "level_maintainer"})
+        else
+            skipped = skipped + 1
         end
-        ::continue::
     end
-    if #machines[0].proxies == 0 then
-        return false, "[错误] 未检测到净水厂主机"
+    table.sort(devices, function(a, b) return a.address < b.address end)
+    local message = string.format("[扫描] 净水机器 %d 台，主机 %d 台，扫描总功率 %s EU/t",
+        scanResult.total, scanResult.host, utils.formatNumber(total))
+    if skipped > 0 then message = message .. "，读取异常 " .. skipped .. " 台" end
+    if gtError or requesterError then message = message .. "，" .. tostring(gtError or requesterError) end
+    return true, message
+end
+
+local function parseSlot(data)
+    if data.isEnable ~= true or data.isFluid ~= true then return end
+    local name = type(data.fluid) == "table" and data.fluid.name or data.name
+    if type(name) ~= "string" then return end
+    local clean = name:lower():gsub("^.-:", "")
+    local level = tonumber(clean:match("^grade([1-8])%s*[_-]?%s*purifiedwater$"))
+    local quantity = tonumber(data.quantity)
+    if level and positive(quantity) and quantity >= 1 then
+        return level, {threshold = math.floor(quantity), enabled = true, fluidId = name}
     end
-    local hasValidEnergy, totalPower = machine.scanAndCalculateTotalPower()
-    return hasValidEnergy, string.format("[扫描] 发现净水机器 %d 台，总可用功率 %s EU/t",
-        MACHINE_SCAN_RESULT.total, utils.formatNumber(totalPower))
+end
+
+function machine.readRequesters()
+    local addresses, reason = oc.addresses("level_maintainer")
+    if not addresses then return nil, reason end
+    local result = {}
+    for _, address in ipairs(addresses) do
+        local proxy, err = oc.call(component, "proxy", address)
+        if not proxy then return nil, tostring(err or "无法连接维护器 " .. address) end
+        for slot = 1, 5 do
+            local data, why = oc.call(proxy, "getSlot", slot)
+            if data ~= nil or why then
+                if type(data) ~= "table" then
+                    return nil, string.format("维护器 %s 槽位 %d: %s", address, slot, tostring(why or "返回异常"))
+                end
+                local ok, level, entry = pcall(parseSlot, data)
+                if not ok then return nil, tostring(level) end
+                if level then result[level] = entry end
+            end
+        end
+    end
+    return result
 end
 
 function machine.loadCacheConfigFromRequesters()
-    local cacheSlots = {}
-    for address, _ in component.list("level_maintainer") do
-        local proxy = component.proxy(address)
-        if not proxy then goto continue end
-        for slot = 1, 5 do
-            local success, slotData = pcall(proxy.getSlot, slot)
-            if success and slotData and slotData.isEnable and slotData.isFluid then
-                local fluidName = slotData.fluid and slotData.fluid.name or slotData.name
-                local cleanName = fluidName:lower():match(":(.+)$") or fluidName:lower()
-                local level = tonumber(string.match(cleanName, "grade(%d+)%s*[_-]?%s*purifiedwater"))
-                if level and level >= 1 and level <= 8 then
-                    cacheSlots[level] = { buffer = slotData.quantity or 0, fluidId = fluidName }
-                end
-            end
-        end
-        ::continue::
-    end
+    local entries, reason = machine.readRequesters()
+    if not entries then return false, reason end
     CONFIG.CACHED_LEVELS = {}
     for level = 1, 8 do
-        local slotInfo = cacheSlots[level]
-        if slotInfo then
-            CONFIG.CACHED_CONFIG[level] = { threshold = slotInfo.buffer, enabled = true, fluidId = slotInfo.fluidId }
+        local entry = entries[level]
+        if entry then
+            CONFIG.CACHED_CONFIG[level] = entry
             table.insert(CONFIG.CACHED_LEVELS, level)
         else
             CONFIG.CACHED_CONFIG[level] = { threshold = 0, enabled = false, fluidId = CONST.FLUID_NAMES[level] }
@@ -304,28 +314,6 @@ function machine.updateMinimumStocks()
                 nextLevelParallel * CONST.MIN_STOCK_MULTIPLIER * CONST.STOCK_PER_PARALLEL
         end
     end
-end
-
--- 净水主机是否运行（带 2 秒缓存；业务 tick 间隔 >=5 秒，不受缓存影响）
-function machine.isWaterPlantRunning()
-    local now = computer.uptime()
-    if plantRunningCache ~= nil and now - plantRunningCacheTime < PLANT_RUNNING_CACHE_TTL then
-        return plantRunningCache
-    end
-    local result = false
-    for _, plant in ipairs(machines[0].proxies) do
-        local success, active = pcall(function()
-            if plant.isMachineActive then return plant.isMachineActive() end
-            return plant.getEUStored and plant.getEUStored() > 0
-        end)
-        if success and active then
-            result = true
-            break
-        end
-    end
-    plantRunningCache = result
-    plantRunningCacheTime = now
-    return result
 end
 
 return machine

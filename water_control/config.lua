@@ -3,7 +3,17 @@
 
 local sides = require("sides")
 
+local settings = {percent = 90, powerPercent = 100, timeout = 300, retry = 3, pause = 300, levels = {}}
+for i = 1, 8 do
+    settings.levels[i] = {source = "auto", enabled = false, goal = 0, limit = 0, holding = false}
+end
+
 local CONFIG = {
+    VERSION = "2.0",
+    SETTINGS = settings,
+    POLL_SECONDS = 5,
+    RESCAN_SECONDS = 120,
+    STOP_TIMEOUT = 300,
     POWER_SWITCH_PORT = sides.west,
     TOTAL_POWER = 0,
     CACHED_CONFIG = {},
@@ -12,7 +22,7 @@ local CONFIG = {
     SYSTEM_EMERGENCY_STOPPED = false,
     LAST_ACTIVE_LEVEL = nil,
     CHECK_INTERVAL_STOPPED = 5,
-    CHECK_INTERVAL_RUNNING = 20,
+    CHECK_INTERVAL_RUNNING = 5,
     IS_PLANT_SHUTDOWN_FROM_RUNNING = false,
     PERSIST_SAVE_INTERVAL = 30,   -- ★ 存档最小间隔（秒）：限频写盘，避免拖慢主循环
     CALCULATED = {
@@ -45,16 +55,10 @@ local CONFIG = {
         VERSION = 1,
         BROADCAST_ENABLED = false,        -- ★ 无线广播总开关（控制面板可切换）
     },
-    -- 流体缓存配置
-    FLUID_CACHE = {
-        TTL = 15.0,            -- 缓存有效期：必须 > QUERY_INTERVAL，留余量防闪
-        PREFETCH = true,
-        QUERY_INTERVAL = 10.0   -- 真正去查流体组件的间隔（秒）
-    },
 }
 
 local CONST = {
-    MAX_STOCK_MULTIPLIER = 5,
+    STAGES = {"澄清", "臭氧处理", "絮凝", "pH 调节", "等离子加热", "紫外处理", "脱气", "萃取"},
     MAX_SINGLE_PARALLEL = 2147483,
     GT_SHOW_LOWER_TIER = 4,
     MAX_VOLTAGE_VALUE = 2147483640,

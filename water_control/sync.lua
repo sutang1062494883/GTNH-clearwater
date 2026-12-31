@@ -57,11 +57,13 @@ function sync.collectSnapshot(runtime)
         systemRunning = UI.systemRunning,
         broadcastEnabled = CONFIG.SYNC.BROADCAST_ENABLED ~= false,  -- ★ 广播开关随快照同步
         logLines = cloneData(UI.logLines),
+        meConnected = machine and machine.getMEInterfaceStatus() or false,
         historyData = cloneData(UI.historyData),
         plantRunning = runtime.plantRunning or false,
         scanResult = cloneData(runtime.scanResult or {}),
         fluidCache = cloneData(runtime.fluidCache or {}),
-        machineStats = machineStats,   -- 成功率/并行数快照
+        machineStats = machineStats,
+        water = runtime.water,
     }
     return snap
 end
@@ -103,6 +105,7 @@ function sync.applySnapshot(snap)
     UI.historyData = snap.historyData or {}
 
     UI._runtime = UI._runtime or {}
+    UI._runtime.meConnected = snap.meConnected == true
     UI._runtime.plantRunning = snap.plantRunning or false
     UI._runtime.scanResult = snap.scanResult or { total = 0, host = 0, units = {} }
     UI._runtime.fluidCache = snap.fluidCache or {}
