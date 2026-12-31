@@ -19,7 +19,7 @@ local function chrome(dc, ctx)
     local y = L.full and 2 or 1
     dc:fill(1,1,L.W,L.title.h," ",C.TEXT,C.PANEL)
     dc:fill(1,1,1,L.title.h,"▌",C.CYAN,C.PANEL)
-    W.text(dc,3,y,23,L.tiny and "净水总控" or "净水总控   v2.0",C.BRIGHT,C.PANEL)
+    W.text(dc,3,y,23,L.tiny and "净水总控" or "净水总控   v5.0",C.BRIGHT,C.PANEL)
     local text = s.readonly and (s.waiting and "等待广播" or s.stale and "连接中断" or "只读镜像") or s.locked and "急停锁定" or s.running and "调度运行" or "调度停止"
     local fg = (s.locked or s.stale) and C.RED or s.running and C.GREEN or C.YELLOW
     W.text(dc,L.estop.x-13,y,11,text,fg,C.PANEL,"right")

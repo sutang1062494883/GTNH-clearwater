@@ -6,11 +6,11 @@ local files = {"config.lua", "utils.lua", "ui_config.lua", "report.lua", "persis
     "net.lua", "sync.lua", "alert.lua", "scheduler.lua", "controller.lua", "water_pages.lua", "water_analysis.lua",
     "dashboard.lua", "render.lua", "vram.lua", "layout.lua", "theme.lua", "widgets.lua", "main.lua", "monitor.lua", "start.lua"}
 local source = (shell.getRunningProgram and shell.getRunningProgram() or ""):match("^(.*)/[^/]+$") or shell.getWorkingDirectory()
-local dest = (shell.getWorkingDirectory() .. "/water_control_v2.0"):gsub("/+", "/")
+local dest = (shell.getWorkingDirectory() .. "/water_control_v5.0"):gsub("/+", "/")
 local stage = dest .. ".installing"
 local function check(dir)
     for _, name in ipairs(files) do assert(loadfile(dir .. "/" .. name)) end
-    assert(assert(loadfile(dir .. "/config.lua"))().CONFIG.VERSION == "2.0", "版本不一致")
+    assert(assert(loadfile(dir .. "/config.lua"))().CONFIG.VERSION == "5.0", "版本不一致")
 end
 local function launchers()
     print("主控端: " .. dest .. "/start.lua")
@@ -18,7 +18,7 @@ local function launchers()
 end
 if fs.exists(dest) then
     check(dest)
-    print("已安装净水总控 v2.0")
+    print("已安装净水总控 v5.0")
     launchers()
     return
 end

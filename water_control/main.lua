@@ -39,7 +39,7 @@ local function receiver()
             return current
         end
         local empty = {time=0, readonly=true, reason="等待同步", levels={}, alerts={}, devices={}, history={recent={},hour={},day={}},
-            logs={net.isReady() and ("等待 v2.0 主控广播 / 端口 " .. port) or "请接入网卡并开启主控广播"},
+            logs={net.isReady() and ("等待 v5.0 主控广播 / 端口 " .. port) or "请接入网卡并开启主控广播"},
             power=0, budget=0, used=0, percent=90, powerPercent=100, timeout=300, retry=3, pause=300}
         for i,name in ipairs(cfg.CONST.STAGES) do
             empty.levels[i]={level=i, name=name, goal=0, target=0, min=0, source="auto", restart=90, status="等待", reason="等待同步",

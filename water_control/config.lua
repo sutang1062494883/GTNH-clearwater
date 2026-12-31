@@ -9,7 +9,7 @@ for i = 1, 8 do
 end
 
 local CONFIG = {
-    VERSION = "2.0",
+    VERSION = "5.0",
     SETTINGS = settings,
     POLL_SECONDS = 5,
     RESCAN_SECONDS = 120,
